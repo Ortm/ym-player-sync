@@ -32,11 +32,23 @@ API_BASES = (
     "https://api.music.yandex.ru",
     "https://api.music.yandex.com",
 )
-CLIENT_HEADER = "YandexMusicAndroid/24023621"
+# Impersonate the desktop app: Yandex serves it real files without an active
+# Plus, while the Android identity gets a promo clip.
+# shortcut: hardcoded desktop version, update it if Yandex deprecates it.
+CLIENT_HEADER = "YandexMusicDesktopAppWindows/5.133.2"
+CLIENT_HEADERS = {
+    "X-Yandex-Music-Client": CLIENT_HEADER,
+    "X-Yandex-Music-Frontend": "new",
+    "X-Yandex-Music-Without-Invocation-Info": "1",
+}
 
-# HMAC key of the official Android app (same public key yandex-music-api
-# and yandex-music-downloader use for file-info request signing).
-SIGN_KEY = "p93jhgh689SBReK6ghtw62"
+# HMAC key of the official desktop app (matching CLIENT_HEADER).
+SIGN_KEY = "kzqU4XhfCaY6B6JTHODeq5"
+
+# get-file-info may answer with a promo clip (wrong trackId) a few times
+# before giving the real track; retry like YandexMusicBetaMod does.
+FILE_INFO_ATTEMPTS = 10
+FILE_INFO_RETRY_DELAY = 0.15
 
 # quality tier -> get-file-info quality value
 QUALITY_VALUES = {"lossless": "lossless", "high": "nq", "low": "lq"}
@@ -142,20 +154,15 @@ class YandexSource:
         retry = Retry(total=3, backoff_factor=1, status_forcelist=[500, 502, 503, 504])
         self.session.mount("https://", HTTPAdapter(max_retries=retry))
         self.session.mount("http://", HTTPAdapter(max_retries=retry))
+        self.session.headers.update(CLIENT_HEADERS)
         if token:
-            self.session.headers.update(
-                {
-                    "Authorization": f"OAuth {token}",
-                    "X-Yandex-Music-Client": CLIENT_HEADER,
-                }
-            )
+            self.session.headers["Authorization"] = f"OAuth {token}"
         self.timeout = timeout
         self.api_base = API_BASES[0]  # updated to whichever mirror answers
 
     def set_token(self, token: str) -> None:
-        self.session.headers.update(
-            {"Authorization": f"OAuth {token}", "X-Yandex-Music-Client": CLIENT_HEADER}
-        )
+        self.session.headers.update(CLIENT_HEADERS)
+        self.session.headers["Authorization"] = f"OAuth {token}"
 
     # -- low-level ----------------------------------------------------
     def _request(self, method: str, path: str, **kwargs: Any) -> Any:
@@ -355,25 +362,29 @@ class YandexSource:
                 "transports": "encraw",
             }
         )
-        try:
-            result = self._request("GET", "/get-file-info", params=params)
-        except SourceError as e:
-            if "not-allowed" in str(e) or " 403" in str(e):
-                raise SourceError(
-                    f"Yandex denied the file download for {track.name} "
-                    f"({quality}, 403 not-allowed): the token's account has "
-                    "no file-download rights — usually no active Yandex "
-                    "Plus/Premium (web playback still works, API file URLs "
-                    "don't). Original error: "
-                    f"{str(e)[:150]}"
-                ) from e
-            raise
-        info = result.get("downloadInfo", result) if isinstance(result, dict) else {}
-        served_id = info.get("trackId")
-        if served_id is not None and str(served_id) != track_id:
-            # Without an active Plus the API answers 200 with one and the
-            # same promo clip for every track instead of refusing. (A
-            # re-released track keeps trackId and only changes realId.)
+        for attempt in range(FILE_INFO_ATTEMPTS):
+            try:
+                result = self._request("GET", "/get-file-info", params=params)
+            except SourceError as e:
+                if "not-allowed" in str(e) or " 403" in str(e):
+                    raise SourceError(
+                        f"Yandex denied the file download for {track.name} "
+                        f"({quality}, 403 not-allowed): the token's account has "
+                        "no file-download rights — usually no active Yandex "
+                        "Plus/Premium (web playback still works, API file URLs "
+                        "don't). Original error: "
+                        f"{str(e)[:150]}"
+                    ) from e
+                raise
+            info = result.get("downloadInfo", result) if isinstance(result, dict) else {}
+            served_id = info.get("trackId")
+            if served_id is None or str(served_id) == track_id:
+                break
+            if attempt + 1 < FILE_INFO_ATTEMPTS:
+                time.sleep(FILE_INFO_RETRY_DELAY)
+        else:
+            # Last answer was still a promo clip (a re-released track keeps
+            # trackId and only changes realId).
             raise SubstitutedTrackError(
                 f"Yandex offered another recording (track {served_id}) instead "
                 f"of {track.name} — it does this with a promo clip when the "

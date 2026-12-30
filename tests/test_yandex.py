@@ -66,6 +66,13 @@ def test_quality_tiers_map_to_file_info_values():
     assert QUALITY_VALUES == {"lossless": "lossless", "high": "nq", "low": "lq"}
 
 
+def test_requests_identify_as_the_desktop_app():
+    headers = YandexSource().session.headers
+    assert headers["X-Yandex-Music-Client"].startswith("YandexMusicDesktopAppWindows/")
+    assert headers["X-Yandex-Music-Frontend"] == "new"
+    assert headers["X-Yandex-Music-Without-Invocation-Info"] == "1"
+
+
 def test_sign_matches_downloader_algorithm():
     params = {"trackId": "123", "quality": "nq", "codecs": "a,b", "transports": "encraw"}
     signed = sign_file_info_params(params, timestamp=1_700_000_000)

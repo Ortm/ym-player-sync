@@ -20,9 +20,28 @@ def _source(**info):
     return src
 
 
-def test_pick_variant_rejects_another_track():
+def test_pick_variant_rejects_another_track(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("ym_player_sync.sources.yandex.time.sleep", sleeps.append)
     with pytest.raises(SubstitutedTrackError, match="Plus"):
         _source(trackId="999", realId="999").pick_variant(TRACK, "lossless")
+    assert len(sleeps) == 9
+
+
+def test_pick_variant_retries_past_promo_clip(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("ym_player_sync.sources.yandex.time.sleep", sleeps.append)
+    src = YandexSource(token="x")
+    responses = iter(
+        [
+            {"downloadInfo": {"trackId": "999", "codec": "mp3", "urls": ["http://ad"]}},
+            {"downloadInfo": {"trackId": "123", "codec": "mp3", "urls": ["http://real"]}},
+        ]
+    )
+    src._request = lambda *a, **kw: next(responses)  # type: ignore
+    variant = src.pick_variant(TRACK, "high")
+    assert variant.urls == ["http://real"]
+    assert len(sleeps) == 1
 
 
 @pytest.mark.parametrize("track_id", ["123", 123])
